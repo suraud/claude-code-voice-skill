@@ -69,6 +69,7 @@ let helpSections: [(title: String, rows: [(String, String)])] = [
         ("タブを押す", "そのセッションが話す相手になる。ほかのセッションは止まって待つ"),
         ("「すべて」を押す", "相手を選ばない。「いま話す」のセッションが順番に話す"),
         ("タブをつまんで移す", "「あとで」に置くと、戻すまで話しかけてこない"),
+        ("タブが多いとき", "ウィンドウの幅に収まらないタブは、次の行に折り返す。ウィンドウの幅を広げると、行が減る"),
         ("丸の色", "緑: 会話中　橙: 話したくて待っている　青の輪: 裏の作業を待っている(押すと話しかけられる)　灰: 作業中、または声では待っていない(画面を見る)"),
         ("青の輪のタブを押す", "そのセッションが「はい、どうぞ」と聞き取りに入る。作業を止める、などを声で伝えられる。話し終えると、「すべて」に戻る"),
     ]),
@@ -295,7 +296,8 @@ func setLane(_ name: String, _ lane: String) {
 
 /// 帯。空いているところをつかむと窓が動く。区画の枠と見出しを描く
 final class DragBar: NSView {
-    var zones: [(rect: NSRect, title: String)] = []
+    /// 区画。タブが折り返すと、1 つの区画が、行ごとの枠に分かれる(見出しは最初の枠にだけ描く)
+    var zones: [(rects: [NSRect], title: String)] = []
     var highlighted: Int? = nil
     var paused = false { didSet { needsDisplay = true } }
     override func mouseDown(with event: NSEvent) { window?.performDrag(with: event) }
@@ -306,16 +308,19 @@ final class DragBar: NSView {
         bounds.fill()
         for (i, z) in zones.enumerated() {
             let on = highlighted == i
-            let path = NSBezierPath(roundedRect: z.rect, xRadius: 7, yRadius: 7)
-            theme.fg.withAlphaComponent(on ? 0.28 : 0.07).setFill()
-            path.fill()
-            theme.fg.withAlphaComponent(on ? 0.9 : 0.22).setStroke()
-            path.lineWidth = 1
-            path.stroke()
-            (z.title as NSString).draw(at: NSPoint(x: z.rect.minX + 7, y: z.rect.minY + 5), withAttributes: [
-                .font: NSFont.systemFont(ofSize: 10, weight: .semibold),
-                .foregroundColor: theme.fg.withAlphaComponent(0.6),
-            ])
+            for (k, rect) in z.rects.enumerated() {
+                let path = NSBezierPath(roundedRect: rect, xRadius: 7, yRadius: 7)
+                theme.fg.withAlphaComponent(on ? 0.28 : 0.07).setFill()
+                path.fill()
+                theme.fg.withAlphaComponent(on ? 0.9 : 0.22).setStroke()
+                path.lineWidth = 1
+                path.stroke()
+                guard k == 0 else { continue }
+                (z.title as NSString).draw(at: NSPoint(x: rect.minX + 7, y: rect.minY + 5), withAttributes: [
+                    .font: NSFont.systemFont(ofSize: 10, weight: .semibold),
+                    .foregroundColor: theme.fg.withAlphaComponent(0.6),
+                ])
+            }
         }
     }
 }
@@ -394,10 +399,11 @@ final class TabChip: NSView {
     override func mouseDragged(with event: NSEvent) {
         guard draggable else { return }
         let dx = event.locationInWindow.x - downPoint.x
-        if !dragging && abs(dx) < 5 { return }
+        let dy = event.locationInWindow.y - downPoint.y
+        if !dragging && abs(dx) < 5 && abs(dy) < 5 { return }
         dragging = true
         needsDisplay = true
-        setFrameOrigin(NSPoint(x: downOrigin.x + dx, y: downOrigin.y))
+        setFrameOrigin(NSPoint(x: downOrigin.x + dx, y: downOrigin.y + dy))
         onDragMove?(self)
     }
     override func mouseUp(with event: NSEvent) {
@@ -479,6 +485,8 @@ final class CaptionController: NSObject {
     var speed = 1.0
     var showingHelp = false
     var draggingChip = false
+    var layingOut = false      // 帯を並べ直している間(窓の幅を直したときに、もう一度並べ直さないため)
+    var barRows = 1
 
     var claudeColor: NSColor { theme.claude }
     var userColor: NSColor { theme.user }
@@ -549,7 +557,7 @@ final class CaptionController: NSObject {
         close.contentTintColor = theme.fg.withAlphaComponent(0.8)
         close.target = self
         close.action = #selector(hide(_:))
-        close.autoresizingMask = [.minXMargin]
+        close.autoresizingMask = [.minXMargin, .minYMargin]
         close.toolTip = "字幕を隠す(次の読み上げや発言でまた出る)"
         bar.addSubview(close)
 
@@ -560,7 +568,7 @@ final class CaptionController: NSObject {
         pauseButton.font = NSFont.systemFont(ofSize: 12, weight: .semibold)
         pauseButton.target = self
         pauseButton.action = #selector(togglePause(_:))
-        pauseButton.autoresizingMask = [.minXMargin]
+        pauseButton.autoresizingMask = [.minXMargin, .minYMargin]
         bar.addSubview(pauseButton)
         stylePause()
 
@@ -572,7 +580,7 @@ final class CaptionController: NSObject {
         helpButton.font = NSFont.systemFont(ofSize: 13, weight: .bold)
         helpButton.target = self
         helpButton.action = #selector(toggleHelp(_:))
-        helpButton.autoresizingMask = [.minXMargin]
+        helpButton.autoresizingMask = [.minXMargin, .minYMargin]
         helpButton.toolTip = "使い方を表示する。もう一度押すと、字幕に戻る"
         bar.addSubview(helpButton)
         styleHelp()
@@ -585,7 +593,7 @@ final class CaptionController: NSObject {
         speedButton.font = NSFont.systemFont(ofSize: 12, weight: .semibold)
         speedButton.target = self
         speedButton.action = #selector(cycleSpeed(_:))
-        speedButton.autoresizingMask = [.minXMargin]
+        speedButton.autoresizingMask = [.minXMargin, .minYMargin]
         speedButton.toolTip = "押すと、読み上げの速さを切り替える(読み上げの途中でも効く)"
         bar.addSubview(speedButton)
         speed = loadSpeed()
@@ -618,7 +626,7 @@ final class CaptionController: NSObject {
         themeButton.font = NSFont.systemFont(ofSize: 14, weight: .medium)
         themeButton.target = self
         themeButton.action = #selector(toggleTheme(_:))
-        themeButton.autoresizingMask = [.minXMargin]
+        themeButton.autoresizingMask = [.minXMargin, .minYMargin]
         themeButton.toolTip = "押すと、窓の色を切り替える(暗い色 / 明るい色)。裏の画面で見やすいほうを選ぶ"
         bar.addSubview(themeButton)
 
@@ -629,7 +637,7 @@ final class CaptionController: NSObject {
         modeButton.font = NSFont.systemFont(ofSize: 12, weight: .semibold)
         modeButton.target = self
         modeButton.action = #selector(toggleMode(_:))
-        modeButton.autoresizingMask = [.minXMargin]
+        modeButton.autoresizingMask = [.minXMargin, .minYMargin]
         bar.addSubview(modeButton)
         mode = loadMode()
 
@@ -640,10 +648,18 @@ final class CaptionController: NSObject {
         memoryButton.font = NSFont.monospacedDigitSystemFont(ofSize: 12, weight: .semibold)
         memoryButton.target = self
         memoryButton.action = #selector(restartKokoro(_:))
-        memoryButton.autoresizingMask = [.minXMargin]
+        memoryButton.autoresizingMask = [.minXMargin, .minYMargin]
         bar.addSubview(memoryButton)
         applyTheme()
         measureMemory()
+        // 窓の幅が変わったら、タブを並べ直す(幅に収まらないタブは、次の行に折り返す)
+        NotificationCenter.default.addObserver(forName: NSWindow.didResizeNotification, object: panel,
+                                               queue: .main) { [weak self] _ in
+            MainActor.assumeIsolated {
+                guard let self, !self.layingOut, !self.draggingChip else { return }
+                self.layoutBar()
+            }
+        }
         Timer.scheduledTimer(withTimeInterval: memorySeconds, repeats: true) { [weak self] _ in
             MainActor.assumeIsolated { self?.measureMemory() }
         }
@@ -943,48 +959,103 @@ final class CaptionController: NSObject {
 
     func lane(of name: String) -> String { sessions[name]?.lane ?? "normal" }
 
-    /// 帯に、「すべて」のタブと、2 つの区画、その中のセッションのタブを並べる
+    /// 帯に、「すべて」のタブと、2 つの区画、その中のセッションのタブを並べる。
+    /// 窓の幅に収まらないタブは、次の行に折り返す。行が増えた分だけ、帯が高くなり、字幕の欄がせまくなる
     func layoutBar() {
+        if layingOut { return }
+        layingOut = true
+        defer { layingOut = false }
         chips.forEach { $0.removeFromSuperview() }
         chips = []
-        var x: CGFloat = 8
         let all = TabChip(name: allTab, draggable: false)
         all.onClick = { [weak self] _ in self?.select(allTab) }
-        all.setFrameOrigin(NSPoint(x: x, y: 5))
-        bar.addSubview(all)
-        chips.append(all)
-        x += all.frame.width + 8
-
-        var zones: [(rect: NSRect, title: String)] = []
+        let titleFont = NSFont.systemFont(ofSize: 10, weight: .semibold)
+        let titleWidths = lanes.map { ceil(($0.title as NSString).size(withAttributes: [.font: titleFont]).width) }
+        var laneChips: [[TabChip]] = []
         for l in lanes {
-            let titleWidth = ceil((l.title as NSString).size(withAttributes: [
-                .font: NSFont.systemFont(ofSize: 10, weight: .semibold)]).width)
-            let zoneX = x
-            x += 7 + titleWidth + 7
-            for name in order where lane(of: name) == l.key {
+            laneChips.append(order.filter { lane(of: $0) == l.key }.map { name in
                 let chip = TabChip(name: name, draggable: true)
                 chip.state = sessions[name]?.state ?? ""
                 chip.onClick = { [weak self] n in self?.select(n) }
                 chip.onDragMove = { [weak self] c in self?.dragMoved(c) }
                 chip.onDrop = { [weak self] c in self?.dropped(c) }
-                chip.setFrameOrigin(NSPoint(x: x, y: 5))
-                bar.addSubview(chip)
-                chips.append(chip)
-                x += chip.frame.width + 4
-            }
-            x += 22  // 空の区画にも、落とせる余白を残す
-            zones.append((NSRect(x: zoneX, y: 2, width: x - zoneX, height: barHeight - 4), l.title))
-            x += 6
+                return chip
+            })
         }
-        bar.zones = zones
-        // タブが、右側のボタンに重ならないようにする。窓の最小の幅を、タブとボタンが並ぶ幅にし、
-        // いまの幅が足りなければ、窓を広げる
-        let needed = x + 390
-        panel.minSize = NSSize(width: max(420, needed), height: 100)
+
+        // 窓の最小の幅は、最初の行に「すべて」と、見出しと、いちばん長いタブが 1 つ並ぶ幅にする
+        // (最初の行の右側には、ボタンが並ぶ)。いまの幅が足りなければ、窓を広げる
+        let buttonsWidth: CGFloat = 390
+        let widestChip = laneChips.joined().map { $0.frame.width }.max() ?? 0
+        let needed = 8 + all.frame.width + 8 + 7 + (titleWidths.max() ?? 0) + 7 + widestChip + 22 + buttonsWidth
         if panel.frame.width < needed {
             var f = panel.frame
             f.size.width = needed
-            panel.setFrame(f, display: true)
+            panel.setFrame(f, display: false)
+        }
+        let barWidth = bar.bounds.width
+        func limit(_ row: Int) -> CGFloat { row == 0 ? barWidth - buttonsWidth : barWidth - 8 }
+
+        // 行と横の位置を決める(行は上から 0, 1, 2…)
+        var placed: [(chip: TabChip, row: Int, x: CGFloat)] = [(all, 0, 8)]
+        var segments: [[(row: Int, minX: CGFloat, maxX: CGFloat)]] = []
+        var row = 0
+        var x: CGFloat = 8 + all.frame.width + 8
+        for (i, list) in laneChips.enumerated() {
+            let head = 7 + titleWidths[i] + 7
+            // 見出しと最初のタブが収まらなければ、区画ごと次の行へ送る
+            if x > 8 && x + head + (list.first?.frame.width ?? 0) + 22 > limit(row) {
+                row += 1
+                x = 8
+            }
+            var parts: [(row: Int, minX: CGFloat, maxX: CGFloat)] = []
+            var startX = x
+            var count = 0   // この行の、この区画に置いたタブの数
+            x += head
+            for chip in list {
+                if count > 0 && x + chip.frame.width + 22 > limit(row) {
+                    parts.append((row, startX, x + 4))
+                    row += 1
+                    x = 8
+                    startX = x
+                    x += 7
+                    count = 0
+                }
+                placed.append((chip, row, x))
+                x += chip.frame.width + 4
+                count += 1
+            }
+            x += 22  // 空の区画にも、落とせる余白を残す
+            parts.append((row, startX, x))
+            segments.append(parts)
+            x += 6
+        }
+
+        // 帯の高さを行の数に合わせ、字幕の欄をその分だけ縮める
+        barRows = row + 1
+        let barH = CGFloat(barRows) * barHeight
+        if let content = panel.contentView {
+            panel.minSize = NSSize(width: max(420, needed), height: 100 + barH - barHeight)
+            if panel.frame.height < panel.minSize.height {
+                var f = panel.frame
+                f.origin.y -= panel.minSize.height - f.height   // 上の端を動かさない
+                f.size.height = panel.minSize.height
+                panel.setFrame(f, display: false)
+            }
+            bar.frame = NSRect(x: 0, y: content.bounds.height - barH, width: content.bounds.width, height: barH)
+            textView.enclosingScrollView?.frame = NSRect(
+                x: 0, y: seekHeight, width: content.bounds.width,
+                height: max(0, content.bounds.height - barH - seekHeight))
+        }
+        func rowY(_ r: Int) -> CGFloat { barH - CGFloat(r + 1) * barHeight }
+        for p in placed {
+            p.chip.setFrameOrigin(NSPoint(x: p.x, y: rowY(p.row) + 5))
+            bar.addSubview(p.chip)
+            chips.append(p.chip)
+        }
+        bar.zones = zip(lanes, segments).map { l, parts in
+            (parts.map { NSRect(x: $0.minX, y: rowY($0.row) + 2, width: $0.maxX - $0.minX, height: barHeight - 4) },
+             l.title)
         }
         bar.highlighted = nil
         bar.needsDisplay = true
@@ -1007,21 +1078,29 @@ final class CaptionController: NSObject {
         render()
     }
 
-    func zoneIndex(at x: CGFloat) -> Int? {
-        if let i = bar.zones.firstIndex(where: { x >= $0.rect.minX && x <= $0.rect.maxX }) { return i }
-        guard let first = bar.zones.first, let last = bar.zones.last else { return nil }
-        return x < first.rect.minX ? 0 : (x > last.rect.maxX ? bar.zones.count - 1 : nil)
+    /// その位置にある区画。どの枠にも入っていなければ、いちばん近い枠の区画
+    func zoneIndex(at point: NSPoint) -> Int? {
+        var best: (index: Int, distance: CGFloat)? = nil
+        for (i, z) in bar.zones.enumerated() {
+            for r in z.rects {
+                let dx = max(r.minX - point.x, 0, point.x - r.maxX)
+                let dy = max(r.minY - point.y, 0, point.y - r.maxY)
+                let d = dx * dx + dy * dy
+                if best == nil || d < best!.distance { best = (i, d) }
+            }
+        }
+        return best?.index
     }
 
     func dragMoved(_ chip: TabChip) {
         draggingChip = true
-        bar.highlighted = zoneIndex(at: chip.frame.midX)
+        bar.highlighted = zoneIndex(at: NSPoint(x: chip.frame.midX, y: chip.frame.midY))
         bar.needsDisplay = true
     }
 
     func dropped(_ chip: TabChip) {
         draggingChip = false
-        if let i = zoneIndex(at: chip.frame.midX), lanes[i].key != lane(of: chip.name) {
+        if let i = zoneIndex(at: NSPoint(x: chip.frame.midX, y: chip.frame.midY)), lanes[i].key != lane(of: chip.name) {
             setLane(chip.name, lanes[i].key)
             sessions = loadSessions()
             // 話す相手に選んでいるセッションを「あとで」へ移したら、相手を選ばない状態に戻す
