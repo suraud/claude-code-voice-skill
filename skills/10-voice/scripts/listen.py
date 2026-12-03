@@ -1690,9 +1690,6 @@ def file_frames(path: str, stop: threading.Event):
             yield frame
 
 
-NOTIFY_WAIT_S = 600  # 確認待ちの知らせで、順番を待つ上限
-
-
 def notify() -> int:
     """Claude Code の hook から呼ばれる。実行の確認が画面に出たことを、声で知らせる。
 
@@ -1701,6 +1698,8 @@ def notify() -> int:
     利用者が別のセッションを話す相手に選んでいる間は、選び直されるまで待つ。
     待機中のセッションが話しかけるときと同じ順番待ちをする。ほかのセッションの読み上げと、
     それに続く利用者の発言が終わってから話す。マイクは開かず、利用者の番にも触れない。
+    順番を待つ時間に上限はない(ほかのセッションが、利用者の返事を長く待っていても、空いたら知らせる)。
+    待っている間に、このセッションが次の会話へ進んだら(確認が済んでいる)、知らせずに終わる。
     """
     try:
         data = json.loads(sys.stdin.read() or "{}")
@@ -1744,7 +1743,6 @@ def notify() -> int:
         lock = open(LOCK_PATH, "a+", encoding="utf-8")
     except OSError:
         return 0
-    start = time.time()
     while True:
         try:
             fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
@@ -1755,8 +1753,12 @@ def notify() -> int:
             fcntl.flock(lock, fcntl.LOCK_UN)
         except OSError:
             pass
-        if time.time() - start >= NOTIFY_WAIT_S:
-            return 0
+        # このセッションが次の会話へ進んだ、会話を終えた、停止やミュートになった。待つのをやめる。
+        # 記録が書き換えられている最中に読むと、読めないことがあるので、間をおいて 2 回確かめる
+        if current() != before:
+            time.sleep(0.5)
+            if current() != before:
+                return 0
         time.sleep(0.3)
     # 待っている間に、このセッションが次の会話へ進んでいたら、確認はもう済んでいる。知らせない
     if current() != before:
