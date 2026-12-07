@@ -274,6 +274,43 @@ class StoppedSay(unittest.TestCase):
         self.assertEqual(sp.pending, 0)
 
 
+class WaitsAgain(unittest.TestCase):
+    """保留や一時停止で止まった聞き取りは、Claude を呼ばずに、順番待ちからやり直す。"""
+
+    def test_background_yield_and_pause_wait_again(self):
+        self.assertTrue(L.waits_again("yield", True, False))
+        self.assertTrue(L.waits_again("paused", True, False))
+
+    def test_foreground_waits_again_only_with_time_left(self):
+        enough = L.MIN_LISTEN_S + L.AGAIN_MARGIN_S
+        self.assertTrue(L.waits_again("yield", False, False, enough))
+        self.assertFalse(L.waits_again("yield", False, False, enough - 1))
+        self.assertFalse(L.waits_again("yield", False, False))
+
+    def test_foreground_wait_leaves_time_to_listen(self):
+        self.assertEqual(L.again_wait(L.LOCK_WAIT_S, 300), 300 - L.MIN_LISTEN_S)
+        self.assertEqual(L.again_wait(L.LOCK_WAIT_S, 10), 0)
+        self.assertEqual(L.again_wait(20, 500), 20)
+
+    def test_note_tells_to_wait_in_background(self):
+        self.assertIn("--wait 21600", L.hold_note("yield", "ほか", False))
+        self.assertIn("--wait 21600", L.hold_note("paused", "", False))
+        self.assertNotIn("--wait 21600", L.hold_note("yield", "ほか", True))
+        self.assertTrue(L.hold_note("yield", "ほか", False).startswith("[保留: "))
+        self.assertTrue(L.hold_note("paused", "", True).startswith("[一時停止: "))
+
+    def test_ends_when_something_was_heard(self):
+        self.assertFalse(L.waits_again("yield", True, True))
+
+    def test_other_reasons_end(self):
+        for reason in ("released", "end-word", "interrupted", "mute", "said"):
+            self.assertFalse(L.waits_again(reason, True, False))
+
+    def test_open_is_dropped(self):
+        argv = ["python", "listen.py", "--wait", "21600", "--open", "a.html", "--say", "文", "--open=b.html"]
+        self.assertEqual(L.again_argv(argv), ["python", "listen.py", "--wait", "21600", "--say", "文"])
+
+
 class Context(unittest.TestCase):
     """会話の履歴の大きさを、Claude Code のセッションの記録から読む。"""
 

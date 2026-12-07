@@ -462,6 +462,53 @@ def background_limits(wait_s: float, idle_s: float, max_s: float) -> tuple[float
     return wait_s, idle_s, max_s
 
 
+AGAIN_ENV = "VOICE_LISTEN_T0"  # 順番待ちからやり直した聞き取りに、最初に始めた時刻を渡す
+AGAIN_MARGIN_S = 30            # 前面の聞き取りをやり直すのに、聞き取りの最低限の秒数に足して、残っていてほしい秒数
+
+
+def waits_again(reason: str, background: bool, heard: bool, left_s: float = 0.0) -> bool:
+    """聞き取りが、保留や一時停止で止まったとき、終わらずに、順番待ちからやり直すか。
+
+    ここで終わると、Claude が呼ばれ、利用者がほかのセッションと話している間に、会話の履歴を送り直す。
+    Claude がすることは、同じコマンドのやり直しだけなので、スクリプトの中でやり直す。
+    発言が聞き取れているときは、Claude に渡すために終わる。
+    前面の聞き取りは、コマンドの制限時間があるので、残りの秒数(left_s)が足りるときだけ、やり直す。
+    """
+    if reason not in ("yield", "paused") or heard:
+        return False
+    return background or left_s >= MIN_LISTEN_S + AGAIN_MARGIN_S
+
+
+def again_wait(wait_s: float, left_s: float) -> float:
+    """やり直した前面の聞き取りが、順番を待つ秒数。聞き取りの最低限の秒数を、残しておく。"""
+    return max(0.0, min(wait_s, left_s - MIN_LISTEN_S))
+
+
+def hold_note(kind: str, focus: str, heard: bool) -> str:
+    """保留(yield)と一時停止(paused)の注記。発言がなければ、Claude に、裏で待つように伝える。"""
+    head = ("[一時停止: 利用者が字幕の窓の停止ボタンを押しました。マイクを閉じました。再開ボタンが押されるまで、どのセッションも話しません"
+            if kind == "paused" else
+            f"[保留: 利用者が字幕の窓で、別のセッション({focus})を話す相手に選びました。読み上げと聞き取りをやめました。利用者が選び直すまで、このセッションは話せません")
+    if heard:
+        return head + "]"
+    return head + ("。前面で待ち直さないでください。同じコマンドに --wait 21600 を付けて、バックグラウンド(run_in_background)で実行し、"
+                   "ターンを終えてください。利用者が戻ると、--say の文を読み上げて聞き取ります(それまで、Claude は呼ばれません)]")
+
+
+def again_argv(argv: list[str]) -> list[str]:
+    """順番待ちからやり直すときの引数。--open は外す(ファイルは、もう開いた。開き直して、画面を切り替えない)。"""
+    out: list[str] = []
+    skip = False
+    for a in argv:
+        if skip:
+            skip = False
+        elif a == "--open":
+            skip = True
+        elif not a.startswith("--open="):
+            out.append(a)
+    return out
+
+
 def orphaned() -> bool:
     """呼び出した側(Claude Code のシェル)が、もういない。待ち続けても、出力を受け取る相手がいない。"""
     return os.getppid() == 1
@@ -2239,6 +2286,12 @@ def main() -> int:
 
     from_file = bool(args.file)
     lock = None
+    background = False
+    try:
+        t0 = float(os.environ.get(AGAIN_ENV, ""))  # 保留や一時停止のあと、順番待ちからやり直している
+        again = True
+    except ValueError:
+        t0, again = time.time(), False
     shown_say, say, points = split_say(args.say) if args.say else (None, None, [])
     said["text"] = shown_say or ""
     if not from_file:
@@ -2248,10 +2301,16 @@ def main() -> int:
             return 0
         background = is_background(args.wait)
         args.wait, args.idle, args.max = background_limits(args.wait, args.idle, args.max)
+        if again and not background:
+            args.wait = again_wait(args.wait, TOTAL_LIMIT_S - (time.time() - t0))
         lock, switched, waited = acquire_turn(args.name, args.wait, args.on_select)
         if lock is None and _cancelled.is_set():
             sessions_update(args.name, "working")
             print("[中断されました]")
+            return 0
+        if lock is None and again and not args.on_select and (_flags["paused"] or _flags["focus"]):
+            # やり直して待ったが、制限時間のうちに、選び直されなかった(再開されなかった)
+            print(hold_note("paused" if _flags["paused"] else "yield", _flags["focus"], False))
             return 0
         if lock is None and args.on_select:
             sessions_update(args.name, "working")
@@ -2261,7 +2320,7 @@ def main() -> int:
             print("[順番待ち: まだ話せません(ほかのセッションが会話中、利用者が別のセッションを話す相手に選んでいる、このセッションが「あとで」に置かれている、停止ボタンが押されている、のいずれか)。読み上げていません]")
             return 0
         if not background:  # 長く待つ指定(バックグラウンド)のときは、コマンドの制限時間を気にしない
-            args.max = max(MIN_LISTEN_S, min(args.max, TOTAL_LIMIT_S - waited))
+            args.max = max(MIN_LISTEN_S, min(args.max, TOTAL_LIMIT_S - (time.time() - t0)))
         if switched and say:
             # 別のセッションから切り替わったときは名乗る。字幕には出さない。
             # セッションの名前も、読みがなの表で読みに直す(英字の名前を、登録した読みで読む)
@@ -2538,6 +2597,13 @@ def main() -> int:
         sessions_update(args.name, after)
         if args.on_select:
             clear_focus(args.name)  # タブを押して話しかけた用は済んだ。ほかのセッションも、順番に話せるようにする
+    if (not from_file and not args.no_reply
+            and waits_again(reason, background, bool(texts), TOTAL_LIMIT_S - (time.time() - t0))):
+        # 保留や一時停止で止まった。Claude を起こさずに、同じ聞き取りを、順番待ちからやり直す。
+        # 利用者が選び直す(再開する)と、--say の文を最初から読み上げて、聞き取る。預かったメモは、そのまま残る
+        sys.stdout.flush()
+        os.environ[AGAIN_ENV] = f"{t0:.1f}"
+        os.execv(sys.executable, again_argv(list(sys.orig_argv)))
     if not from_file:
         if reason != "said":
             play(CUE_END)
@@ -2583,8 +2649,8 @@ def main() -> int:
         "idle": f"[打ち切り: {args.idle:g} 秒間、{idle_what}。{waiting_for}。{next_step}]",
         "max": f"[打ち切り: 制限時間({args.max:g} 秒)に達しました。{'発言の途中かもしれません' if key_mode else waiting_for}。{next_step}]",
         "mute": "[ミュート: 利用者が「ミュート」と言いました。マイクを閉じました]",
-        "paused": "[一時停止: 利用者が字幕の窓の停止ボタンを押しました。マイクを閉じました。再開ボタンが押されるまで、どのセッションも話しません]",
-        "yield": f"[保留: 利用者が字幕の窓で、別のセッション({_flags['focus']})を話す相手に選びました。読み上げと聞き取りをやめました。利用者が選び直すまで、このセッションは話せません]",
+        "paused": hold_note("paused", "", bool(texts) or args.no_reply),
+        "yield": hold_note("yield", _flags["focus"], bool(texts) or args.no_reply),
         "interrupted": "[中断されました]",
         "eof": f"[音声ファイルの終わりに達しました。「{args.end_word}」は聞こえていません]",
     }
