@@ -255,6 +255,25 @@ class Background(unittest.TestCase):
         self.assertEqual(L.background_limits(21600, 480, 480), (inf, inf, inf))
 
 
+class StoppedSay(unittest.TestCase):
+    """返事のいらない一言(say)は、止められたあと、何も話されなければ戻る(Claude を待たせ続けない)。"""
+
+    def test_returns_soon_after_rest_is_read(self):
+        self.assertFalse(L.say_is_over(L.SAY_DONE_S - 0.1, False))
+        self.assertTrue(L.say_is_over(L.SAY_DONE_S, False))
+
+    def test_waits_longer_while_cut_short(self):
+        self.assertFalse(L.say_is_over(L.SAY_DONE_S, True))
+        self.assertTrue(L.say_is_over(L.SAY_STOPPED_S, True))
+
+    def test_resume_is_marked_until_read(self):
+        sp = L.Speaker.__new__(L.Speaker)  # 音声を作らずに、印だけを確かめる
+        sp.written, sp.first_heard, sp.resuming, sp.pending = 0, "x", False, None
+        sp.resume()
+        self.assertTrue(sp.resuming)
+        self.assertEqual(sp.pending, 0)
+
+
 class Context(unittest.TestCase):
     """会話の履歴の大きさを、Claude Code のセッションの記録から読む。"""
 

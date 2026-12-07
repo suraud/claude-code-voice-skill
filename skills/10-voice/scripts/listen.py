@@ -819,6 +819,20 @@ def key_down() -> bool:
     return bool(cg.CGEventSourceKeyState(0, TALK_KEY)) or bool(cg.CGEventSourceFlagsState(0) & TALK_KEY_FLAG)
 
 
+SAY_DONE_S = 1.0      # 返事のいらない一言(say)が止められ、続きを最後まで読み終えたあと、この秒数、何もなければ戻る
+SAY_STOPPED_S = 5.0   # 一言が止められたまま、続きも読まれず、何も話されないとき、この秒数で戻る
+
+
+def say_is_over(quiet_s: float, cut_short: bool) -> bool:
+    """止められた一言(say)を、終わりにしてよいか。
+
+    quiet_s は、キーも、声も、読み上げもない状態が続いた秒数。cut_short は、読み上げが途中で止まったままか。
+    一言は、読み終えたら戻って、Claude を作業に進ませる。止められたあとに戻る所がないと、
+    利用者が話すまで、Claude が何もせずに待ち続ける。
+    """
+    return quiet_s >= (SAY_STOPPED_S if cut_short else SAY_DONE_S)
+
+
 KEY_SETTLE_S = 0.15   # キーが、この秒数、単独で押され続けたら「話すために押した」とみなす
 BARGE_SETTLE_S = 0.5  # 読み上げ中は、長めに待つ。⌘ と数字のようなショートカットで、読み上げを止めないため
 _hold = {"since": 0.0, "chord": False, "settle": KEY_SETTLE_S}
@@ -1290,6 +1304,7 @@ class Speaker:
         self.first_heard: str | None = None  # 最初の再生で伝わった範囲(読み直しでは変えない)
         self.pending: int | None = None      # 止められた所から読み上げを続ける、という指示(バイト位置)
         self.playing = False                 # いま、音を出しているか
+        self.resuming = False                # 続きを読む指示を受けて、まだ読み終えていない
         self.thread: threading.Thread | None = None
         self.t0 = time.time()                # 記録用:読み上げを頼まれた時刻
         self.synth_s: float | None = None    # 記録用:音声を作るのにかかった秒数
@@ -1391,6 +1406,7 @@ class Speaker:
     def resume(self) -> None:
         """止められた所の少し手前から、読み上げを続ける(キーに触れただけで、何も話されなかったとき)。"""
         self.first_heard = None
+        self.resuming = True
         self.pending = max(0, self.written - int(1.0 * KOKORO_RATE) * 2) // 2 * 2
 
     def close(self) -> None:
@@ -1560,14 +1576,17 @@ class Speaker:
                 self.cancel.clear()
                 speak_lock, out = self._open(sd)
                 if out is None:
+                    self.resuming = False
                     continue
                 self.written = start if frac is None else self._seek_start(frac)
                 with speak_lock, out:
                     self._run(out, self.written, False)
+                self.resuming = False
                 self._report(False)
         except Exception:
             pass
         finally:
+            self.resuming = False
             self._report(False, active=False)
 
 
@@ -2320,6 +2339,7 @@ def main() -> int:
     hold_frames = 0   # キーを押し続けているフレーム数
     memo_seen = 0     # 合図を鳴らし終えたメモの数
     up_ticks = 0      # キーが離されてからの回数(約 30 ミリ秒ごと)
+    quiet_s = 0.0     # 止められた一言(say)で、キーも、声も、読み上げもない状態が続いた秒数
     down = False
 
     def cut() -> None:
@@ -2414,6 +2434,21 @@ def main() -> int:
             barged = False
             speaker.resume()
 
+        if args.no_reply and speaker and not speaking:
+            # 返事のいらない一言が、途中で止められたあと。話されれば、ふつうの聞き取りとして発言を返す。
+            # 何も話されなければ、続きを読み終えたところで(続きが読まれないときも、少し待って)戻る
+            busy = (down or talking or in_speech or bool(texts) or speaker.playing or speaker.resuming
+                    or state["memo_count"] != memo_seen)
+            quiet_s = 0.0 if busy else quiet_s + FRAME_S
+            if key_mode and speaker.cut_short() and quiet_s >= RELEASE_GRACE_S + 0.3:
+                # 読み直しの途中で、もう一度キーで止められ、何も話されなかった。最初のときと同じく、続きを読む
+                barged = False
+                quiet_s = 0.0
+                speaker.resume()
+            if say_is_over(quiet_s, speaker.cut_short()):
+                state["reason"] = state["reason"] or "said"
+                break
+
         if frame is None:
             pass
         elif in_speech:
@@ -2473,6 +2508,10 @@ def main() -> int:
     stop.set()
     frames.close()  # ここでマイクを閉じる(文字にするのを待つ間、開いたままにしない)
     cut_short = bool(speaker) and speaking and not barged  # 読み上げの途中で、停止や保留になった
+    # 一言が止められたまま、何も話されずに終わった
+    stopped_say = state["reason"] == "said" and (barged or (bool(speaker) and speaker.cut_short()))
+    if stopped_say:
+        barged = False  # 発言がないので、割り込みとしては扱わない
     if speaker:
         speaker.close()
     if in_speech and not state["reason"]:
@@ -2516,6 +2555,10 @@ def main() -> int:
             print(f"[割り込み: 読み上げを途中で止めました。伝わったのは、およそ次の部分までです:「{heard}」]")
         else:
             print("[割り込み: 読み上げを始めてすぐに止めました。ほぼ伝わっていません]")
+    if stopped_say:
+        heard = speaker.heard_text() if speaker else ""
+        print(f"[読み上げは途中で止められ、発言はありませんでした。伝わったのは、およそ次の部分までです:「{heard}」]" if heard
+              else "[読み上げは、始めてすぐに止められ、発言はありませんでした。ほぼ伝わっていません]")
     if cut_short and reason in ("yield", "paused"):
         heard = speaker.heard_text() if speaker else ""
         print(f"[読み上げは途中で止まりました。伝わったのは、およそ次の部分までです:「{heard}」]" if heard
