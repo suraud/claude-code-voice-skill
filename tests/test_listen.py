@@ -311,6 +311,21 @@ class WaitsAgain(unittest.TestCase):
         self.assertEqual(L.again_argv(argv), ["python", "listen.py", "--wait", "21600", "--say", "文"])
 
 
+class TabPressed(unittest.TestCase):
+    """裏の待機は、待ち始めたあとにタブが押されたときだけ応じる(選択は、話し終えても残るため)。"""
+
+    def test_pressed_after_start(self):
+        self.assertTrue(L.tab_pressed("調査", 105.0, "調査", 100.0))
+
+    def test_selected_before_start_is_ignored(self):
+        self.assertFalse(L.tab_pressed("調査", 95.0, "調査", 100.0))
+        self.assertFalse(L.tab_pressed("調査", 0.0, "調査", 100.0))
+
+    def test_other_tab(self):
+        self.assertFalse(L.tab_pressed("ほか", 105.0, "調査", 100.0))
+        self.assertFalse(L.tab_pressed(None, 105.0, "調査", 100.0))
+
+
 class Context(unittest.TestCase):
     """会話の履歴の大きさを、Claude Code のセッションの記録から読む。"""
 

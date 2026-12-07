@@ -184,7 +184,7 @@ LANES = ("normal", "later")
 _boot: list[str] = []
 # paused: 字幕の窓の停止ボタンが押されているか。focus: 利用者が話す相手に選んだセッション(選んでいなければ None)。
 # どちらも sessions_update が更新する
-_flags: dict = {"paused": False, "focus": None}
+_flags: dict = {"paused": False, "focus": None, "focus_t": 0.0}
 
 
 def boot_id() -> str:
@@ -277,6 +277,10 @@ def sessions_update(name: str, state: str | None = None) -> dict:
             _flags["paused"] = bool(data.get("paused"))
             focus = data.get("focus")
             _flags["focus"] = focus if focus in data["sessions"] else None  # 会話を終えたセッションは相手にしない
+            try:
+                _flags["focus_t"] = float(data.get("focus_t") or 0)  # タブが押された時刻(字幕の窓が書く)
+            except (TypeError, ValueError):
+                _flags["focus_t"] = 0.0
             return data["sessions"]
     except OSError:
         return {name: {"lane": "normal"}}
@@ -368,19 +372,13 @@ def kokoro_restarting() -> bool:
         return False
 
 
-def clear_focus(name: str) -> None:
-    """話す相手がこのセッションなら、選んでいない状態(「すべて」)に戻す。"""
-    try:
-        with open(SESSIONS_PATH, "r+", encoding="utf-8") as f:
-            fcntl.flock(f, fcntl.LOCK_EX)
-            data = json.loads(f.read() or "{}")
-            if data.get("focus") == name:
-                data.pop("focus")
-                f.seek(0)
-                f.truncate()
-                f.write(json.dumps(data, ensure_ascii=False))
-    except (OSError, ValueError):
-        pass
+def tab_pressed(focus: str | None, focus_t: float, name: str, since: float) -> bool:
+    """裏の待機(--on-select)を始めたあとに、利用者が、このセッションのタブを押したか。
+
+    話す相手の選択は、話し終えても残す(利用者が選んだものを、勝手に変えない)。
+    選択が残っているだけでは、話しかけない。待機を始めてから、タブが押されたときだけ応じる。
+    """
+    return focus == name and focus_t >= since
 
 
 def may_speak(sessions: dict, name: str) -> bool:
@@ -535,8 +533,8 @@ def acquire_turn(name: str, wait_s: float = LOCK_WAIT_S, on_select: bool = False
     while True:
         try:
             sessions = sessions_update(name)
-            if on_select and _flags["focus"] != name:
-                raise BlockingIOError  # まだタブを押されていない
+            if on_select and not tab_pressed(_flags["focus"], _flags["focus_t"], name, start):
+                raise BlockingIOError  # まだタブを押されていない(前から選ばれているだけでは、話しかけない)
             if not may_speak(sessions, name):
                 raise BlockingIOError  # 置き場所の決まりで、まだ話せない
             fcntl.flock(f, fcntl.LOCK_EX | fcntl.LOCK_NB)
@@ -2096,7 +2094,7 @@ def main() -> int:
     ap.add_argument("--no-reply", action="store_true", help="読み上げるだけで、聞き取らずに終わる。順番も手放す(返事のいらない一言に使う。voice.sh say が付ける)")
     ap.add_argument("--name", default=session_name(), help="このセッションの呼び名(既定: 作業フォルダの名前)")
     ap.add_argument("--mode", choices=("key", "word"), default=None, help="聞き取りの方式。key: キーを押している間だけ聞く。word: 合言葉が聞こえるまで聞く。指定しなければ、字幕の窓で選ばれている方式(選ばれていなければ key)。検証のとき以外は指定しない")
-    ap.add_argument("--on-select", action="store_true", help="利用者が字幕の窓でこのセッションのタブを押すまで、読み上げも聞き取りもせずに待つ(裏の作業を待つ間に、声で話しかけられるようにする。--wait と一緒に、バックグラウンドで使う)。終わったら、話す相手の選択を外す")
+    ap.add_argument("--on-select", action="store_true", help="利用者が字幕の窓でこのセッションのタブを押すまで、読み上げも聞き取りもせずに待つ(裏の作業を待つ間に、声で話しかけられるようにする。--wait と一緒に、バックグラウンドで使う)。話す相手の選択は、終わっても変えない")
     ap.add_argument("--wait", type=float, default=LOCK_WAIT_S, help=f"話す順番を待つ秒数の上限(既定: {LOCK_WAIT_S})。これより大きい値(21600 など)を付けると、バックグラウンドで動かす聞き取りとして扱い、順番待ちも聞き取りも、時間では終わらない(利用者が話すか、voice.sh cancel で止めるまで待つ)")
     ap.add_argument("--end-word", default="以上", help="発言の終わりを示す合言葉(既定: 以上)")
     ap.add_argument("--idle", type=float, default=480, help="声が聞こえない状態がこの秒数続いたら打ち切る(既定: 480)")
@@ -2595,8 +2593,6 @@ def main() -> int:
         # 保留や停止で止まったセッションは、まだ話したいことがある。作業中(灰色)ではなく、順番待ち(橙)にする
         after = "muted" if reason == "mute" else "waiting" if reason in ("yield", "paused") else "working"
         sessions_update(args.name, after)
-        if args.on_select:
-            clear_focus(args.name)  # タブを押して話しかけた用は済んだ。ほかのセッションも、順番に話せるようにする
     if (not from_file and not args.no_reply
             and waits_again(reason, background, bool(texts), TOTAL_LIMIT_S - (time.time() - t0))):
         # 保留や一時停止で止まった。Claude を起こさずに、同じ聞き取りを、順番待ちからやり直す。
