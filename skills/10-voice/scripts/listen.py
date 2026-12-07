@@ -1066,13 +1066,34 @@ def whisper_prompt() -> str:
 # 認識の調査用。このフォルダがある間だけ、聞き取った区切りごとに、音声と認識の結果を残す(Mac の中だけ)。
 # 認識の誤りを、同じ録音で比べて調べるために使う。ふだんは、フォルダを作らない(録音は残らない)。
 # 始めるとき: mkdir -m 700 ~/.voicemode/10-voice-debug  終えるとき: フォルダごと消す
+# 短い発言だけを残すときは、フォルダの中の max-seconds というファイルに、秒数を書く(例: 2)。それより短い区切りだけが残る
 DEBUG_DIR = os.path.expanduser("~/.voicemode/10-voice-debug")
+
+
+def debug_wanted(seconds: float, limit_text: str) -> bool:
+    """この長さの区切りを、調査用に残すか。limit_text は max-seconds の中身(ファイルがなければ空)。
+
+    秒数として読めない中身のときは、残さない(残す範囲を、書いた人の意図より広げないため)。
+    """
+    if not limit_text.strip():
+        return True
+    try:
+        return seconds < float(limit_text.strip())
+    except ValueError:
+        return False
 
 
 def debug_keep(pcm: bytes, raw: str, result: str, hint: str = "") -> None:
     """調査用のフォルダがあれば、音声(認識に渡す前の音)と、認識の結果を残す。失敗しても、聞き取りは続ける。"""
     try:
         if not os.path.isdir(DEBUG_DIR):
+            return
+        try:
+            with open(os.path.join(DEBUG_DIR, "max-seconds"), encoding="utf-8") as f:
+                limit_text = f.read()
+        except FileNotFoundError:
+            limit_text = ""
+        if not debug_wanted(len(pcm) / (RATE * 2), limit_text):
             return
         stamp = time.strftime("%Y%m%d-%H%M%S") + f"-{os.getpid()}-{int(time.time() * 1000) % 1000:03d}"
         fd = os.open(os.path.join(DEBUG_DIR, stamp + ".wav"), os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)

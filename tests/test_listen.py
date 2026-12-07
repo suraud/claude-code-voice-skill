@@ -105,6 +105,19 @@ class Notation(unittest.TestCase):
         self.assertEqual(L.to_notation("print"), "print")   # INT を当てはめない
 
 
+class DebugWanted(unittest.TestCase):
+    def test_no_limit_keeps_all(self):
+        self.assertTrue(L.debug_wanted(10.0, ""))
+
+    def test_limit_keeps_only_short(self):
+        self.assertTrue(L.debug_wanted(1.2, "2\n"))
+        self.assertFalse(L.debug_wanted(2.0, "2\n"))
+        self.assertFalse(L.debug_wanted(5.0, "2"))
+
+    def test_unreadable_limit_keeps_nothing(self):
+        self.assertFalse(L.debug_wanted(0.5, "short"))
+
+
 class Patterns(unittest.TestCase):
     def test_end_word(self):
         p = L.end_pattern("以上")
