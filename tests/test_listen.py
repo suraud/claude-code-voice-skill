@@ -171,6 +171,11 @@ class Transcribe(unittest.TestCase):
     def test_short_fix(self):
         self.assertEqual(L.transcribe(FakeClient("おい。"), silence(1.0)), "はい。")
 
+    def test_clipped_iiyo(self):
+        for heard in ("よー。", "よぉ。", "よ"):
+            self.assertEqual(L.transcribe(FakeClient(heard), silence(1.0)), "いいよ。")
+        self.assertEqual(L.transcribe(FakeClient("よー、それでいこう"), silence(1.0)), "よー、それでいこう")
+
     def test_short_fix_only_whole_segment(self):
         self.assertEqual(L.transcribe(FakeClient("おい、ちょっと待って"), silence(1.0)), "おい、ちょっと待って")
 
