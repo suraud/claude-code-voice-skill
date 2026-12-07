@@ -1098,6 +1098,17 @@ def local_client() -> httpx.Client:
     return httpx.Client(timeout=120, trust_env=False)
 
 
+# 日本語の発言には出てこない文字(ハングル、キリル文字、ヘブライ文字、アラビア文字、デーヴァナーガリー、タイ文字)。
+# 音声認識は、日本語と指定していても、短い発言やはっきりしない発言を、まれに、ほかの言語の文字で返す
+FOREIGN = re.compile(r"[\u1100-\u11ff\u3130-\u318f\uac00-\ud7af\u0400-\u04ff\u0590-\u05ff\u0600-\u06ff\u0900-\u097f\u0e00-\u0e7f]")
+RETRY_TEMPERATURE = "0.4"  # 認識し直すときの、ゆらぎの大きさ。同じ結果を繰り返さないために、0 より大きくする
+
+
+def is_foreign(text: str) -> bool:
+    """認識の結果に、日本語の発言には出てこない言語の文字が混ざっているか。"""
+    return bool(FOREIGN.search(text))
+
+
 def transcribe(client: httpx.Client, pcm: bytes, context: str = "") -> str:
     """音声を文字にする。context は、直前に Claude が読み上げた文(字幕に出した表記)。
 
@@ -1112,9 +1123,19 @@ def transcribe(client: httpx.Client, pcm: bytes, context: str = "") -> str:
     prompt = " ".join(context.split())[-CONTEXT_MAX_CHARS:] if use_context else whisper_prompt()
     if prompt:
         data["prompt"] = prompt
-    r = client.post(WHISPER_URL, files={"file": ("segment.wav", to_wav(boost(pcm)), "audio/wav")}, data=data)
+    wav = to_wav(boost(pcm))
+    r = client.post(WHISPER_URL, files={"file": ("segment.wav", wav, "audio/wav")}, data=data)
     r.raise_for_status()
     text = " ".join(r.json().get("text", "").split())
+    if is_foreign(text):
+        # ほかの言語の文字で返ってきた。1 回だけ、認識し直す。それでも直らなければ、聞き取れなかった扱いにする
+        # (意味の通らない文字を Claude に渡すより、利用者に、もう一度話してもらう)
+        r = client.post(WHISPER_URL, files={"file": ("segment.wav", wav, "audio/wav")},
+                        data={**data, "temperature": RETRY_TEMPERATURE})
+        r.raise_for_status()
+        text = " ".join(r.json().get("text", "").split())
+        if is_foreign(text):
+            text = ""
     bare = re.sub(rf"[{BOUNDARY}]", "", text)
     if bare in HALLUCINATIONS or (prompt and bare == re.sub(rf"[{BOUNDARY}]", "", prompt)):
         result = ""  # 決まった聞き間違い、または、教えた語の並びがそのまま返ってきた

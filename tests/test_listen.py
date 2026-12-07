@@ -151,6 +151,18 @@ class FakeClient:
         return FakeResponse(self.text)
 
 
+class SeqClient:
+    """Whisper の代わり。呼ばれるたびに、次の文を返す(認識し直しを確かめる)。"""
+
+    def __init__(self, *texts):
+        self.texts = list(texts)
+        self.calls = []
+
+    def post(self, url, files=None, data=None):
+        self.calls.append(dict(data or {}))
+        return FakeResponse(self.texts.pop(0))
+
+
 def silence(seconds: float) -> bytes:
     return b"\x00\x00" * int(L.RATE * seconds)
 
@@ -186,6 +198,29 @@ class Transcribe(unittest.TestCase):
     def test_echoed_prompt_is_dropped(self):
         said = "期限は来週でよいですか"
         self.assertEqual(L.transcribe(FakeClient(said + "。"), silence(3.0), said), "")
+
+    def test_foreign_script_is_detected(self):
+        for text in ("용디요.", "Привет", "مرحبا", "สวัสดี"):
+            self.assertTrue(L.is_foreign(text), text)
+        for text in ("読んでもいいですよ。", "GitHub に push して", "OK です", "①と②"):
+            self.assertFalse(L.is_foreign(text), text)
+
+    def test_foreign_result_is_retried(self):
+        c = SeqClient("용디요.", "いいですよ。")
+        self.assertEqual(L.transcribe(c, silence(1.0)), "いいですよ。")
+        self.assertEqual(len(c.calls), 2)
+        self.assertNotIn("temperature", c.calls[0])
+        self.assertIn("temperature", c.calls[1])
+
+    def test_foreign_result_twice_is_dropped(self):
+        c = SeqClient("용디요.", "네.")
+        self.assertEqual(L.transcribe(c, silence(1.0)), "")
+        self.assertEqual(len(c.calls), 2)
+
+    def test_japanese_result_is_not_retried(self):
+        c = SeqClient("はい、それで")
+        L.transcribe(c, silence(1.0))
+        self.assertEqual(len(c.calls), 1)
 
     def test_sends_only_to_local_whisper(self):
         c = FakeClient("はい")
