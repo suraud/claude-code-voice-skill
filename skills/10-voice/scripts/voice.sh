@@ -1,6 +1,6 @@
 #!/bin/bash
 # 音声会話用のローカルサービス(Whisper、Kokoro)を切り替える。
-# 使い方: voice.sh on [名前] | off | stop | status | restart-kokoro | listen [listen.py の引数] | say '文' | yomi '表記' '読み' | mic builtin|default | review [日付] | release | end | cancel | notify | stop-check | captions on|off
+# 使い方: voice.sh on [名前] | off | stop | status | restart-kokoro | listen [listen.py の引数] | say '文' | yomi '表記' '読み' | mic builtin|default | review [日付] | release | end | cancel | goto | notify | stop-check | captions on|off
 # 何度実行しても同じ結果になる。
 set -u
 umask 077   # ここから作るファイル(印、ログ、字幕の窓のプログラム)を、本人だけが読めるようにする
@@ -305,6 +305,12 @@ case "${1:-}" in
     [ -x "$PY" ] || exit 0
     exec "$PY" "$(dirname "$0")/listen.py" --cancel
     ;;
+  goto)
+    # tmux を、話す相手に選んでいるセッション(選んでいなければ、最後に会話したセッション)の画面に切り替える。
+    # 字幕の窓の「画面へ」のボタンから呼ばれる。
+    [ -x "$PY" ] || exit 0
+    exec "$PY" "$(dirname "$0")/listen.py" --goto
+    ;;
   stop-check)
     # Claude Code の hook(Stop)から呼ぶ。音声会話の途中で、聞き取りを呼ばずにターンを終えようとしたら、引き止める。
     [ -x "$PY" ] || exit 0
@@ -336,7 +342,7 @@ case "${1:-}" in
     esac
     ;;
   *)
-    echo "使い方: $0 on | off | stop | status | restart-kokoro | listen [引数] | say '文' | yomi '表記' '読み' | mic builtin|default | review [日付] | release | end | cancel | notify | stop-check | captions on|off" >&2
+    echo "使い方: $0 on | off | stop | status | restart-kokoro | listen [引数] | say '文' | yomi '表記' '読み' | mic builtin|default | review [日付] | release | end | cancel | goto | notify | stop-check | captions on|off" >&2
     exit 2
     ;;
 esac

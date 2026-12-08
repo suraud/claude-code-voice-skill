@@ -15,6 +15,9 @@ import unittest
 
 _home = tempfile.mkdtemp(prefix="10-voice-test-")
 os.environ["HOME"] = _home
+# tmux の中でテストを動かしても、動いている tmux の画面の枠には、触れない
+for _k in ("TMUX", "TMUX_PANE"):
+    os.environ.pop(_k, None)
 os.makedirs(os.path.join(_home, ".voicemode"), mode=0o700)
 # 利用者の読みがなの表(テスト用)。listen.py は、最初に使うときに 1 回だけ読む
 with os.fdopen(os.open(os.path.join(_home, ".voicemode", "10-voice-yomi.tsv"), os.O_WRONLY | os.O_CREAT, 0o600), "w", encoding="utf-8") as f:
@@ -507,6 +510,43 @@ class StopOwnListen(unittest.TestCase):
         self.record({"a": {}})
         self.assertFalse(L.stop_own_listen("a"))
         self.assertFalse(L.stop_own_listen("ない名前"))
+
+
+class Tmux(unittest.TestCase):
+    """tmux の画面の見分け方と、「画面へ」で移る先。tmux そのものは呼ばない。"""
+
+    def setUp(self):
+        self.env = {k: os.environ.pop(k, None) for k in ("TMUX", "TMUX_PANE")}
+
+    def tearDown(self):
+        for k, v in self.env.items():
+            os.environ.pop(k, None)
+            if v is not None:
+                os.environ[k] = v
+
+    def test_here(self):
+        self.assertIsNone(L.tmux_here())   # tmux の外
+        os.environ.update(TMUX="/tmp/tmux-1/default,123,0", TMUX_PANE="%7")
+        here = L.tmux_here()
+        self.assertEqual((here["pane"], here["sock"]), ("%7", "/tmp/tmux-1/default"))
+        os.environ["TMUX_PANE"] = "7; kill-server"   # 画面の番号の形でないものは、使わない
+        self.assertIsNone(L.tmux_here())
+
+    def test_goto_target(self):
+        tm = {"pane": "%1", "sock": "/s"}
+        sessions = {"a": {"t": 10, "tmux": tm}, "b": {"t": 20, "tmux": tm}, "c": {"t": 30}}
+        self.assertEqual(L.goto_target({"sessions": sessions, "focus": "a"}), "a")   # 話す相手に選んでいるもの
+        self.assertEqual(L.goto_target({"sessions": sessions}, "a"), "a")            # なければ、最後に会話したもの
+        self.assertEqual(L.goto_target({"sessions": sessions, "focus": "b"}, "a"), "b")
+        self.assertEqual(L.goto_target({"sessions": sessions}, "c"), "b")            # それも tmux の外なら、最後に動きのあったもの
+        self.assertEqual(L.goto_target({"sessions": sessions}), "b")
+        self.assertEqual(L.goto_target({"sessions": sessions, "focus": "c"}), "b")   # tmux の外のセッションへは、移れない
+        self.assertIsNone(L.goto_target({"sessions": {"c": {"t": 30}}}))
+
+    def test_outside_tmux_does_nothing(self):
+        L.tmux_label(None, "a")
+        L.tmux_unlabel(None)
+        self.assertIsNone(L.tmux_run({"bin": "/nonexistent/tmux", "sock": "/s"}, "list-panes"))
 
 
 class Safety(unittest.TestCase):

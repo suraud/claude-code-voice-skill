@@ -98,6 +98,7 @@ let helpSections: [(title: String, rows: [(String, String)])] = [
         ("/10-voice", "音声で会話する"),
         ("「終わり」と言う、または /10-voice off", "この Claude Code の、音声の会話を終える"),
         ("/10-voice stop", "サービスを止める(使わない日)"),
+        ("「画面へ」のボタン", "tmux を使っているとき、選んでいるタブのセッションの画面に切り替える。画面の枠の上には、タブと同じ名前が出る"),
     ]),
 ]
 
@@ -496,6 +497,7 @@ final class CaptionController: NSObject {
     let modeButton = NSButton(frame: .zero)
     var mode = "key"
     let memoryButton = NSButton(frame: .zero)
+    let gotoButton = NSButton(frame: .zero)
     var kokoroPid: pid_t? = nil
     var kokoroBytes: UInt64? = nil
     var restartPressedAt = Date.distantPast   // 押した直後は、印ができる前でも「再起動中」と出す
@@ -652,6 +654,21 @@ final class CaptionController: NSObject {
         memoryButton.action = #selector(restartKokoro(_:))
         memoryButton.autoresizingMask = [.minXMargin, .minYMargin]
         bar.addSubview(memoryButton)
+
+        // tmux を、話す相手に選んでいるセッションの画面に切り替えるボタン
+        gotoButton.frame = NSRect(x: bar.bounds.width - 440, y: 5, width: 58, height: 20)
+        gotoButton.title = "画面へ"
+        gotoButton.isBordered = false
+        gotoButton.wantsLayer = true
+        gotoButton.layer?.cornerRadius = 6
+        gotoButton.font = NSFont.systemFont(ofSize: 12, weight: .semibold)
+        gotoButton.target = self
+        gotoButton.action = #selector(gotoPane(_:))
+        gotoButton.autoresizingMask = [.minXMargin, .minYMargin]
+        gotoButton.toolTip = voiceScript == nil
+            ? "使うには、/10-voice をもう一度実行する"
+            : "tmux を、選んでいるタブのセッションの画面に切り替える(「すべて」のときは、最後に話したセッション)"
+        bar.addSubview(gotoButton)
         applyTheme()
         measureMemory()
         // 窓の幅が変わったら、タブを並べ直す(幅に収まらないタブは、次の行に折り返す)
@@ -727,6 +744,16 @@ final class CaptionController: NSObject {
         try? p.run()   // 終わるのは待たない。表示は、印のファイルと測ったメモリで変わる
     }
 
+    @objc func gotoPane(_ sender: Any?) {
+        guard let script = voiceScript else { return }
+        let p = Process()
+        p.executableURL = URL(fileURLWithPath: "/bin/bash")
+        p.arguments = [script, "goto"]
+        p.standardOutput = FileHandle.nullDevice
+        p.standardError = FileHandle.nullDevice
+        try? p.run()   // 終わるのは待たない
+    }
+
     @objc func toggleMode(_ sender: Any?) {
         mode = mode == "key" ? "word" : "key"
         setMode(mode)
@@ -754,10 +781,11 @@ final class CaptionController: NSObject {
     func applyTheme() {
         panel.backgroundColor = theme.background
         closeButton.contentTintColor = theme.fg.withAlphaComponent(0.8)
-        for b in [helpButton, speedButton, themeButton] {
+        for b in [helpButton, speedButton, themeButton, gotoButton] {
             b.contentTintColor = theme.fg
         }
         themeButton.layer?.backgroundColor = theme.fg.withAlphaComponent(0.14).cgColor
+        gotoButton.layer?.backgroundColor = theme.fg.withAlphaComponent(0.14).cgColor
         seekLabel.textColor = theme.fg.withAlphaComponent(0.6)
         stylePause()
         styleHelp()
@@ -987,7 +1015,7 @@ final class CaptionController: NSObject {
 
         // 窓の最小の幅は、最初の行に「すべて」と、見出しと、いちばん長いタブが 1 つ並ぶ幅にする
         // (最初の行の右側には、ボタンが並ぶ)。いまの幅が足りなければ、窓を広げる
-        let buttonsWidth: CGFloat = 390
+        let buttonsWidth: CGFloat = 454
         let widestChip = laneChips.joined().map { $0.frame.width }.max() ?? 0
         let needed = 8 + all.frame.width + 8 + 7 + (titleWidths.max() ?? 0) + 7 + widestChip + 22 + buttonsWidth
         if panel.frame.width < needed {

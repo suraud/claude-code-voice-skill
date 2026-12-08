@@ -34,6 +34,7 @@ import json
 import os
 import queue
 import re
+import shutil
 import signal
 import subprocess
 import sys
@@ -236,6 +237,96 @@ def stop_own_listen(name: str, wait_s: float = 0.0) -> bool:
     return True
 
 
+# tmux の画面(ペイン)の枠に出す名前の書式。音声会話をしている画面は、字幕の窓のタブと同じ名前。ほかは、画面の番号
+TMUX_BORDER_FORMAT = ("#{?#{@voice_name},#[bold#,fg=black#,bg=cyan] 🎙 #{@voice_name} #[default],"
+                      "#[fg=colour245] #{pane_index} #[default]}")
+
+
+def tmux_run(tm: dict, *args: str) -> str | None:
+    """tmux に命令を送る。tm は tmux_here の値(または、記録にあるもの)。失敗したら None。出力は返す。"""
+    try:
+        r = subprocess.run([tm.get("bin") or "tmux", "-S", tm["sock"], *args],
+                           capture_output=True, text=True, timeout=2)
+    except (OSError, KeyError, TypeError, subprocess.SubprocessError):
+        return None
+    return r.stdout if r.returncode == 0 else None
+
+
+def tmux_here() -> dict | None:
+    """このコマンドが動いている tmux の画面。tmux の中でなければ None。"""
+    pane, sock = os.environ.get("TMUX_PANE", ""), os.environ.get("TMUX", "").split(",")[0]
+    if not (re.fullmatch(r"%\d+", pane) and sock):
+        return None
+    return {"pane": pane, "sock": sock, "bin": shutil.which("tmux") or "tmux"}
+
+
+def tmux_label(tm: dict | None, name: str) -> None:
+    """tmux の画面の枠の上に、セッションの名前を出す(字幕の窓のタブと、同じ名前)。
+
+    画面をたくさん分割していると、話しているセッションの画面が、どこにあるか分からなくなるため。
+    名前は、その画面だけの値(@voice_name)に書く。画面の題は、Claude Code が書き換えるので使わない。
+    枠の表示は、その画面のあるウィンドウだけで有効にする。tmux の設定ファイルは変えない。
+    """
+    if not tm:
+        return
+    if tmux_run(tm, "set", "-p", "-t", tm["pane"], "@voice_name", name) is None:
+        return
+    tmux_run(tm, "set", "-w", "-t", tm["pane"], "pane-border-status", "top")
+    tmux_run(tm, "set", "-w", "-t", tm["pane"], "pane-border-format", TMUX_BORDER_FORMAT)
+
+
+def tmux_unlabel(tm: dict | None) -> None:
+    """tmux の画面の枠から、名前を消す。そのウィンドウに、名前の出ている画面がなくなったら、枠の表示も元に戻す。"""
+    if not tm:
+        return
+    if tmux_run(tm, "set", "-pu", "-t", tm["pane"], "@voice_name") is None:
+        return
+    left = tmux_run(tm, "list-panes", "-t", tm["pane"], "-F", "#{@voice_name}")
+    if left is not None and not left.strip():
+        tmux_run(tm, "set", "-wu", "-t", tm["pane"], "pane-border-status")
+        tmux_run(tm, "set", "-wu", "-t", tm["pane"], "pane-border-format")
+
+
+def tmux_of(me: dict) -> dict | None:
+    """記録にある、セッションの tmux の画面。なければ None。"""
+    tm = me.get("tmux") if isinstance(me, dict) else None
+    return tm if isinstance(tm, dict) and tm.get("pane") and tm.get("sock") else None
+
+
+def goto_target(data: dict, last: str = "") -> str | None:
+    """「画面へ」で移る先のセッション。話す相手に選んでいるもの。選んでいなければ、最後に会話したもの(last)。
+
+    記録の時刻(t)は、作業を始めただけでも変わるので、最後に会話したセッションの目安には、順番の持ち主を使う。
+    どちらもなければ、最後に動きのあったもの。
+    """
+    sessions = {k: v for k, v in (data.get("sessions") or {}).items() if tmux_of(v)}
+    for name in (data.get("focus"), last):
+        if name in sessions:
+            return name
+    return max(sessions, key=lambda k: sessions[k].get("t") or 0) if sessions else None
+
+
+def tmux_goto() -> int:
+    """tmux を、セッションの画面に切り替える(字幕の窓の「画面へ」のボタンが呼ぶ)。"""
+    data = read_record() or {}
+    try:
+        with open(LOCK_PATH, encoding="utf-8") as f:
+            last = read_floor(f)[0]   # 最後に会話したセッション(順番の持ち主)
+    except OSError:
+        last = ""
+    name = goto_target(data, last)
+    if name is None:
+        print("移る先がありません(tmux の中で音声会話をしているセッションが、ありません)")
+        return 1
+    tm = tmux_of(data["sessions"][name])
+    if tmux_run(tm, "select-window", "-t", tm["pane"]) is None or tmux_run(tm, "select-pane", "-t", tm["pane"]) is None:
+        print(f"{name} の画面が見つかりません")
+        return 1
+    tmux_run(tm, "switch-client", "-t", tm["pane"])   # tmux のセッションが別のときも、そこへ移る(つながっていなければ、何も起きない)
+    print(f"{name} の画面へ移りました")
+    return 0
+
+
 def same_boot(recorded) -> bool:
     """記録にある起動時刻が、いまの起動と同じか。
 
@@ -278,6 +369,15 @@ def sessions_update(name: str, state: str | None = None) -> dict:
                     me["pids"] = pids
                     me.pop("pid", None)
                     dirty = True
+            # tmux の画面を残す。字幕の窓の「画面へ」で移るためと、会話を終えたときに、枠の名前を消すため
+            here = tmux_here()
+            relabel = here is not None and me.get("tmux") != here
+            if here != me.get("tmux"):
+                if here:
+                    me["tmux"] = here
+                else:
+                    me.pop("tmux", None)
+                dirty = True
             if state is not None:
                 me["state"] = state
                 me["t"] = int(time.time())
@@ -299,7 +399,10 @@ def sessions_update(name: str, state: str | None = None) -> dict:
                 _flags["focus_t"] = float(data.get("focus_t") or 0)  # タブが押された時刻(字幕の窓が書く)
             except (TypeError, ValueError):
                 _flags["focus_t"] = 0.0
-            return data["sessions"]
+            result = data["sessions"]
+        if relabel:
+            tmux_label(here, name)   # 記録のロックを放してから(tmux の応答を、ほかのセッションに待たせない)
+        return result
     except OSError:
         return {name: {"lane": "normal"}}
 
@@ -327,12 +430,14 @@ def session_end(name: str) -> None:
         with open(SESSIONS_PATH, "r+", encoding="utf-8") as f:
             fcntl.flock(f, fcntl.LOCK_EX)
             data = json.loads(f.read() or "{}")
-            if isinstance(data.get("sessions"), dict) and data["sessions"].pop(name, None) is not None:
+            gone = data["sessions"].pop(name, None) if isinstance(data.get("sessions"), dict) else None
+            if gone is not None:
                 if data.get("focus") == name:
                     data.pop("focus")
                 f.seek(0)
                 f.truncate()
                 f.write(json.dumps(data, ensure_ascii=False))
+        tmux_unlabel(tmux_of(gone) or tmux_here())
     except (OSError, ValueError):
         pass
 
@@ -2168,6 +2273,7 @@ def main() -> int:
     ap.add_argument("--rename", metavar="名前", help="このセッションに名前を付ける(字幕の窓のタブと、名乗りに使う。voice.sh on 名前 が呼ぶ)")
     ap.add_argument("--unmute", action="store_true", help="このセッションのミュートを解く(voice.sh on が呼ぶ)")
     ap.add_argument("--reset", action="store_true", help="セッションの記録、話す相手、停止の状態、話す順番を空にする(voice.sh stop が呼ぶ)。方式、速さ、マイクの選択は残す")
+    ap.add_argument("--goto", action="store_true", help="tmux を、話す相手に選んでいるセッション(選んでいなければ、最後に会話したセッション)の画面に切り替える")
     ap.add_argument("--cancel", action="store_true", help="このセッションの、動いている聞き取り(バックグラウンドで待っているものを含む)を止める")
     ap.add_argument("--stop-check", action="store_true", help="hook 用。音声会話の途中で、聞き取りを呼ばずにターンを終えようとしたら、引き止める")
     ap.add_argument("--notify", action="store_true", help="hook 用。標準入力の JSON にある作業フォルダのセッションが音声で会話中なら、確認待ちを声で知らせる")
@@ -2180,8 +2286,12 @@ def main() -> int:
         return notify()
     if args.stop_check:
         return stop_check()
+    if args.goto:
+        return tmux_goto()
     if args.reset:
         rec = read_record() or {}
+        for v in (rec.get("sessions") or {}).values():
+            tmux_unlabel(tmux_of(v))   # tmux の画面の枠に出した名前を、消す
         keep = {k: rec[k] for k in ("mode", "speed", "mic", "names") if k in rec}   # 付けた名前は、サービスを止めても残す
         fd = os.open(SESSIONS_PATH, os.O_RDWR | os.O_CREAT, 0o600)
         with os.fdopen(fd, "r+", encoding="utf-8") as f:
@@ -2211,6 +2321,7 @@ def main() -> int:
         record_set("mic", args.mic)
     if args.print_mode or args.mic:
         if args.print_mode:
+            tmux_label(tmux_here(), args.name)   # 名前を付け直したあとも、tmux の画面の枠の名前を合わせる
             print(f"セッション: {args.name}")  # 同じフォルダから 2 つ目を開いていれば、番号が付いている
         print("方式: キーを押している間だけ聞く(右コマンド)" if listen_mode() == "key"
               else "方式: 「以上」と言うまで聞く(マイクは開いたまま)")
