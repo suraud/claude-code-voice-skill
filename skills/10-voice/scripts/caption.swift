@@ -96,8 +96,8 @@ let helpSections: [(title: String, rows: [(String, String)])] = [
     ]),
     ("始め方と終わり方", [
         ("/10-voice", "音声で会話する"),
-        ("/10-voice off", "サービスを止める(使わない日)"),
-        ("「終わり」と言う", "音声の会話を終える"),
+        ("「終わり」と言う、または /10-voice off", "この Claude Code の、音声の会話を終える"),
+        ("/10-voice stop", "サービスを止める(使わない日)"),
     ]),
 ]
 

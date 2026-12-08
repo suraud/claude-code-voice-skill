@@ -477,6 +477,38 @@ class Files(unittest.TestCase):
         self.assertEqual(L.norm_path(nfd), unicodedata.normalize("NFC", os.path.realpath(nfd)))
 
 
+class StopOwnListen(unittest.TestCase):
+    """会話を終えるとき(voice.sh off、end)と cancel が、このセッションの聞き取りだけを止める。"""
+
+    def spawn(self, *tail):
+        import subprocess
+        p = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(30)", *tail])
+        self.addCleanup(lambda: (p.kill(), p.wait()))
+        return p
+
+    def record(self, sessions):
+        with open(L.SESSIONS_PATH, "w", encoding="utf-8") as f:
+            f.write(json.dumps({"sessions": sessions}))
+
+    def test_stops_only_own_listen(self):
+        mine, other = self.spawn("listen.py"), self.spawn("listen.py")
+        self.record({"a": {"lpid": mine.pid}, "b": {"lpid": other.pid}})
+        self.assertTrue(L.stop_own_listen("a", wait_s=0.2))
+        self.assertIsNotNone(mine.wait(timeout=5))
+        self.assertIsNone(other.poll())   # ほかのセッションの聞き取りは、止めない
+
+    def test_leaves_reused_pid_alone(self):
+        p = self.spawn("other.py")   # 記録の番号が、別のプロセスに使い回されていた場合
+        self.record({"a": {"lpid": p.pid}})
+        self.assertFalse(L.stop_own_listen("a"))
+        self.assertIsNone(p.poll())
+
+    def test_nothing_running(self):
+        self.record({"a": {}})
+        self.assertFalse(L.stop_own_listen("a"))
+        self.assertFalse(L.stop_own_listen("ない名前"))
+
+
 class Safety(unittest.TestCase):
     """音声を Mac の外へ出さない、置き場所の外を触らない、何でも開かない。"""
 

@@ -218,6 +218,24 @@ def is_listen(pid) -> bool:
     return bool(re.search(r"(?:^|[/ ])" + re.escape(os.path.basename(__file__)) + r"(?: |$)", out.strip()))
 
 
+def stop_own_listen(name: str, wait_s: float = 0.0) -> bool:
+    """このセッションの、動いている聞き取り(バックグラウンドで待っているものを含む)を止める。止めたら True。
+
+    wait_s を渡すと、止めた聞き取りが終わるのを、その秒数まで待つ(終わる前に記録を消すと、聞き取りが記録を書き戻すため)。
+    """
+    lpid = (((read_record() or {}).get("sessions") or {}).get(name) or {}).get("lpid")
+    if not (lpid and lpid != os.getpid() and pid_alive(lpid) and is_listen(lpid)):
+        return False
+    try:
+        os.kill(int(lpid), signal.SIGTERM)
+    except (OSError, ValueError, TypeError):
+        return False
+    deadline = time.monotonic() + wait_s
+    while time.monotonic() < deadline and pid_alive(lpid):
+        time.sleep(0.1)
+    return True
+
+
 def same_boot(recorded) -> bool:
     """記録にある起動時刻が、いまの起動と同じか。
 
@@ -1930,7 +1948,7 @@ def stop_check() -> int:
                   "裏で走っている作業の完了を待つだけで、利用者に聞くことがないなら、聞き取りは張らず、"
                   "voice.sh say '…結果が出たら声をかけます' で一言伝え、voice.sh listen --on-select --wait 21600 --say 'はい、どうぞ' を"
                   "バックグラウンドで実行してから、ターンを終えてよい(場面/裏の作業を待つ.md)。"
-                  "利用者が音声の終了を望んでいるなら、voice.sh end を実行してください。",
+                  "利用者が音声の終了を望んでいるなら、voice.sh off を実行してください。",
     }, ensure_ascii=False))
     return 0
 
@@ -1938,7 +1956,7 @@ def stop_check() -> int:
 def memo_watch() -> int:
     """Claude の作業中(どのセッションもマイクを開いていない間)に、キーを押して話したメモを預かる。
 
-    voice.sh on が起動し、off が止める。キーが押されている間だけマイクを開く。
+    voice.sh on が起動し、stop が止める。キーが押されている間だけマイクを開く。
     宛先は、利用者が話す相手に選んでいるセッション。選んでいなければ、最後に話していたセッション。
     """
     single = open(MEMO_WATCH_LOCK, "a+", encoding="utf-8")
@@ -2143,13 +2161,13 @@ def main() -> int:
     ap.add_argument("--idle", type=float, default=480, help="声が聞こえない状態がこの秒数続いたら打ち切る(既定: 480)")
     ap.add_argument("--max", type=float, default=480, help="聞き始めてからこの秒数で打ち切る(既定: 480)")
     ap.add_argument("--release", action="store_true", help="持ち続けている順番を手放して終わる(時間切れのあと、聞き取りを再開しないときに使う)")
-    ap.add_argument("--end", action="store_true", help="音声での会話を終える。順番を手放し、字幕の窓のタブから消す")
+    ap.add_argument("--end", action="store_true", help="音声での会話を終える。動いている聞き取りを止め、順番を手放し、字幕の窓のタブから消す")
     ap.add_argument("--yomi", nargs="+", metavar="語", help="利用者の読みがなの表に足す。表記、読み、(あれば)聞き間違いの順に指定する。同じ表記があれば書き換える")
     ap.add_argument("--mic", choices=("builtin", "default"), help="聞き取りに使うマイクを選ぶ。builtin: Mac 本体のマイク。default: 既定の入力(イヤホンなど)。全セッションで共通")
     ap.add_argument("--print-mode", action="store_true", help="いま選ばれている聞き取りの方式を表示する(voice.sh on と status が呼ぶ)")
     ap.add_argument("--rename", metavar="名前", help="このセッションに名前を付ける(字幕の窓のタブと、名乗りに使う。voice.sh on 名前 が呼ぶ)")
     ap.add_argument("--unmute", action="store_true", help="このセッションのミュートを解く(voice.sh on が呼ぶ)")
-    ap.add_argument("--reset", action="store_true", help="セッションの記録、話す相手、停止の状態、話す順番を空にする(voice.sh off が呼ぶ)。方式、速さ、マイクの選択は残す")
+    ap.add_argument("--reset", action="store_true", help="セッションの記録、話す相手、停止の状態、話す順番を空にする(voice.sh stop が呼ぶ)。方式、速さ、マイクの選択は残す")
     ap.add_argument("--cancel", action="store_true", help="このセッションの、動いている聞き取り(バックグラウンドで待っているものを含む)を止める")
     ap.add_argument("--stop-check", action="store_true", help="hook 用。音声会話の途中で、聞き取りを呼ばずにターンを終えようとしたら、引き止める")
     ap.add_argument("--notify", action="store_true", help="hook 用。標準入力の JSON にある作業フォルダのセッションが音声で会話中なら、確認待ちを声で知らせる")
@@ -2180,13 +2198,7 @@ def main() -> int:
             pass
         return 0
     if args.cancel:
-        me = ((read_record() or {}).get("sessions") or {}).get(args.name) or {}
-        lpid = me.get("lpid")
-        if lpid and lpid != os.getpid() and pid_alive(lpid) and is_listen(lpid):
-            os.kill(int(lpid), signal.SIGTERM)
-            print("聞き取りを止めました")
-        else:
-            print("動いている聞き取りは、ありません")
+        print("聞き取りを止めました" if stop_own_listen(args.name) else "動いている聞き取りは、ありません")
         return 0
     if args.memo_watch:
         return memo_watch()
@@ -2222,6 +2234,9 @@ def main() -> int:
             session_set_state(args.name, "working")
         return 0
     if args.release or args.end:
+        if args.end:
+            # 裏で待っている聞き取りが残っていると、順番を待ち続け、タブにも戻ってくる。先に止めて、終わるのを少し待つ
+            stop_own_listen(args.name, wait_s=3.0)
         release_turn(args.name)
         if args.end:
             session_end(args.name)

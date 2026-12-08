@@ -87,5 +87,19 @@ for args in "" "unknown" "yomi" "yomi 表記" "mic" "mic other" "captions" "capt
   if [ "$code" = 2 ] && grep -q "使い方" "$T/err"; then echo "ok   引数「${args}」は使い方を出して終わる"; else echo "NG   引数「${args}」(終了コード ${code})"; fail=$((fail + 1)); fi
 done
 
+# off は、このセッションの会話を終えるだけで、サービスを止める命令を呼ばない(サービスを止めるのは stop)。
+# 一時のホームには Python がないので、会話を終える処理の入口で止まる。stop は、動いているサービスに触れるので、ここでは呼ばない
+printf '#!/bin/sh\necho "$@" >> "$HOME/vm-calls"\nexit 0\n' > "$T/.local/bin/voicemode"
+for args in "off" "end"; do
+  rm -f "$T/vm-calls"
+  out=$(env -i HOME="$T" PATH="$PATH" bash "$VOICE" $args 2>&1); code=$?
+  n=$((n + 1))
+  if [ "$code" != 0 ] && [[ "$out" == *"Python が見つかりません"* ]] && [ ! -e "$T/vm-calls" ] && [[ "$out" != *"whisper"* ]]; then
+    echo "ok   ${args} は、サービスを止める命令を呼ばない"
+  else
+    echo "NG   ${args} は、サービスを止める命令を呼ばない(終了コード ${code})"; echo "     出力: $out"; fail=$((fail + 1))
+  fi
+done
+
 echo "voice.sh: $n 件中 $((n - fail)) 件が通りました"
 [ "$fail" = 0 ]

@@ -1,6 +1,6 @@
 #!/bin/bash
 # 音声会話用のローカルサービス(Whisper、Kokoro)を切り替える。
-# 使い方: voice.sh on [名前] | off | status | restart-kokoro | listen [listen.py の引数] | say '文' | yomi '表記' '読み' | mic builtin|default | review [日付] | release | end | cancel | notify | stop-check | captions on|off
+# 使い方: voice.sh on [名前] | off | stop | status | restart-kokoro | listen [listen.py の引数] | say '文' | yomi '表記' '読み' | mic builtin|default | review [日付] | release | end | cancel | notify | stop-check | captions on|off
 # 何度実行しても同じ結果になる。
 set -u
 umask 077   # ここから作るファイル(印、ログ、字幕の窓のプログラム)を、本人だけが読めるようにする
@@ -224,7 +224,8 @@ case "${1:-}" in
     "$PY" "$(dirname "$0")/listen.py" --unmute 2>/dev/null   # このセッションがミュート中なら、解く
     "$PY" "$(dirname "$0")/listen.py" --print-mode 2>/dev/null
     ;;
-  off)
+  stop)
+    # サービスを止める(全セッション)。ログイン時の自動起動も解除する。このセッションの会話だけを終えるのは off。
     # 動いている聞き取りを、すべて止める(ほかのセッションが、裏で順番を待っているものも含む)。
     # 止めないと、サービスを止めたあとも、マイクを開いたまま、話す順番を持ち続ける
     if pgrep -f "$LISTEN_PAT" >/dev/null 2>&1; then
@@ -321,8 +322,9 @@ case "${1:-}" in
     [ -x "$PY" ] || die "VoiceMode の Python が見つかりません: $PY"
     exec "$PY" "$(dirname "$0")/listen.py" --release
     ;;
-  end)
-    # 音声での会話を終える。順番を手放し、字幕の窓のタブから、このセッションを消す。
+  off|end)
+    # このセッションの、音声での会話を終える。動いている聞き取りを止め、順番を手放し、字幕の窓のタブから、このセッションを消す。
+    # サービス、字幕の窓、ほかのセッションの会話は、そのまま(サービスを止めるのは stop)。off と end は同じ。
     [ -x "$PY" ] || die "VoiceMode の Python が見つかりません: $PY"
     exec "$PY" "$(dirname "$0")/listen.py" --end
     ;;
@@ -334,7 +336,7 @@ case "${1:-}" in
     esac
     ;;
   *)
-    echo "使い方: $0 on | off | status | restart-kokoro | listen [引数] | say '文' | yomi '表記' '読み' | mic builtin|default | review [日付] | release | end | cancel | notify | stop-check | captions on|off" >&2
+    echo "使い方: $0 on | off | stop | status | restart-kokoro | listen [引数] | say '文' | yomi '表記' '読み' | mic builtin|default | review [日付] | release | end | cancel | notify | stop-check | captions on|off" >&2
     exit 2
     ;;
 esac
